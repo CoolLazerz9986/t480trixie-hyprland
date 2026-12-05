@@ -138,7 +138,8 @@ sudo apt install -y waybar fuzzel mako-notifier libnotify-bin kitty swaybg \
   fonts-jetbrains-mono fonts-noto fonts-noto-color-emoji papirus-icon-theme jq \
   udiskie gvfs gvfs-backends thunar-volman imv file-roller thunar-archive-plugin \
   7zip zip unzip wf-recorder qt6ct gnome-themes-extra adwaita-icon-theme \
-  libglib2.0-bin dconf-gsettings-backend
+  libglib2.0-bin dconf-gsettings-backend \
+  python3-gi gir1.2-gtk-4.0 gir1.2-gtk4layershell-1.0
 
 # Step 3: login screen
 sudo apt install -y greetd tuigreet
@@ -331,7 +332,7 @@ apt list --installed 2>/dev/null | grep bpo | cut -d/ -f1 | xargs sudo apt-mark 
 
 ### Window switching
 
-Alt + Tab works like Windows: hold Alt, tap Tab to move down the list of windows (most recently used first), and release Alt to switch. A quick tap switches straight back to the previous window with nothing shown. While Alt is held, a small list appears as a notification with an arrow on the selected window. Alt + Shift + Tab goes backwards and Escape cancels. It covers all workspaces and lives at `~/.local/bin/alttab`.
+Alt + Tab works like Windows: hold Alt, tap Tab to move down the list of windows (most recently used first), and release Alt to switch. A quick tap switches straight back to the previous window with nothing shown. While Alt is held, a centered GTK4 (`gtk4-layer-shell`) overlay appears with per-row `Papirus-Dark` icons and single-line `...`-truncated titles, driven at 0% idle CPU by `~/.local/bin/alttab-daemon` and `~/.local/bin/alttab`. Alt + Shift + Tab goes backwards and Escape cancels.
 
 Super + Shift + Tab opens a searchable menu of every window instead: type to filter and press Enter to jump to one (`~/.local/bin/window-switcher`). Both need `jq`, which section 4 installs. Super + W cycles to the next window on the current workspace.
 

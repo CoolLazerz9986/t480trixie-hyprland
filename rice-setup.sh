@@ -34,6 +34,7 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("udiskie --tray")
     hl.exec_cmd("sh -c '$HOME/.local/bin/apply-theme'")
     hl.exec_cmd("sh -c '$HOME/.local/bin/battery-notify'")
+    hl.exec_cmd("sh -c '$HOME/.local/bin/alttab-daemon'")
     hl.exec_cmd("wl-paste --watch cliphist store")
     hl.exec_cmd("sh -c 'if [ -f ~/Pictures/wall.jpg ]; then exec swaybg -i ~/Pictures/wall.jpg -m fill; else exec swaybg -c \"#1e1e2e\"; fi'")
 end)
@@ -111,10 +112,32 @@ hl.bind(mod .. " + P", hl.dsp.window.pseudo())
 hl.bind(mod .. " + Y", hl.dsp.window.pin())
 hl.bind(mod .. " + T", hl.dsp.layout("togglesplit"))
 
--- Alt + Tab window switcher via fuzzel (MRU order with previous window pre-selected,
--- real Papirus desktop icons, and single-line cutoff). Needs ~/.local/bin/alttab.
-hl.bind("ALT + Tab", hl.dsp.exec_cmd("sh -c '$HOME/.local/bin/alttab'"))
-hl.bind("ALT + SHIFT + Tab", hl.dsp.exec_cmd("sh -c '$HOME/.local/bin/alttab'"))
+-- Alt + Tab like Windows: hold Alt, tap Tab to move through windows (most
+-- recently used first), release Alt to switch. Alt + Shift + Tab goes backwards.
+-- Escape cancels. Needs the alttab helper written below.
+local function at(cmd) return hl.dsp.exec_cmd("sh -c '$HOME/.local/bin/alttab " .. cmd .. "'") end
+hl.bind("ALT + Tab", function()
+    hl.dispatch(at("next"))
+    hl.dispatch(hl.dsp.submap("alttab"))
+end)
+hl.bind("ALT + SHIFT + Tab", function()
+    hl.dispatch(at("prev"))
+    hl.dispatch(hl.dsp.submap("alttab"))
+end)
+hl.define_submap("alttab", function()
+    hl.bind("ALT + Tab", at("next"), { repeating = true })
+    hl.bind("ALT + SHIFT + Tab", at("prev"), { repeating = true })
+    local function commit()
+        hl.dispatch(at("commit"))
+        hl.dispatch(hl.dsp.submap("reset"))
+    end
+    hl.bind("ALT + Alt_L", commit, { release = true, transparent = true })
+    hl.bind("ALT + Alt_R", commit, { release = true, transparent = true })
+    hl.bind("escape", function()
+        hl.dispatch(at("cancel"))
+        hl.dispatch(hl.dsp.submap("reset"))
+    end)
+end)
 
 -- Searchable window menu (all workspaces): Super + Shift + Tab
 hl.bind(mod .. " + SHIFT + Tab", hl.dsp.exec_cmd("sh -c '$HOME/.local/bin/window-switcher'"))
@@ -177,44 +200,245 @@ cat > "$HOME/.local/bin/window-switcher" <<'SW_EOF'
 #!/usr/bin/env bash
 clients=$(hyprctl clients -j | jq '[.[] | select(.mapped)]')
 idx=$(echo "$clients" \
-  | jq -r '.[] | "[\(.workspace.name)] \(.class) — \(.title)"' \
-  | fuzzel --dmenu --index --prompt "window ")
+  | jq -r '
+      def trunc($n): if length > $n then .[0:($n - 3)] + "..." else . end;
+      .[]
+      | (.class // "window") as $cls
+      | (.title // "" | gsub("[\t\n]"; " ")) as $title
+      | "[\(.workspace.name)] \($title | trunc(38))\u0000icon\u001f\($cls | ascii_downcase)"' \
+  | fuzzel --dmenu --index --width=48 --prompt "window ")
 [ -z "$idx" ] && exit 0
 addr=$(echo "$clients" | jq -r ".[$idx].address")
 hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })"
 SW_EOF
 chmod +x "$HOME/.local/bin/window-switcher"
 
-# Alt + Tab window switcher (fuzzel with Papirus desktop icons, MRU order, single-line cutoff), needs jq
+# Alt + Tab daemon (GTK4 + gtk4-layer-shell): persistent 0%-CPU background overlay
+# with per-row Papirus icons and native Pango "..." cutoff, plus a <1ms FIFO client.
+backup "$HOME/.local/bin/alttab-daemon"
+cat > "$HOME/.local/bin/alttab-daemon" <<'ATD_EOF'
+#!/usr/bin/python3
+"""Persistent GTK4 + gtk4-layer-shell Alt+Tab switcher daemon (0% idle CPU)."""
+from ctypes import CDLL
+import fcntl
+import glob
+import json
+import os
+import stat
+import subprocess
+
+for _lib in [*glob.glob("/usr/lib/*/libgtk4-layer-shell.so.0"), "libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"]:
+    try:
+        CDLL(_lib)
+        break
+    except OSError:
+        pass
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LayerShell, Pango
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+FIFO = os.path.join(RUNTIME, "alttab.fifo")
+LOCK = os.path.join(RUNTIME, "alttab-daemon.lock")
+
+_lock_fd = open(LOCK, "w")
+try:
+    fcntl.flock(_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    raise SystemExit(0)
+
+if not os.path.exists(FIFO) or not stat.S_ISFIFO(os.stat(FIFO).st_mode):
+    try:
+        os.unlink(FIFO)
+    except FileNotFoundError:
+        pass
+    os.mkfifo(FIFO, 0o600)
+
+CSS = b"""
+window.alttab-win { background-color: transparent; }
+box.alttab-card {
+  background-color: rgba(30, 30, 46, 0.95);
+  border: 2px solid #cba6f7;
+  border-radius: 10px;
+  padding: 10px;
+}
+box.alttab-row { padding: 7px 12px; border-radius: 8px; }
+box.alttab-row.selected { background-color: #45475a; }
+label.alttab-ws { color: #a6adc8; font-family: "JetBrains Mono", monospace; font-size: 12px; margin-right: 8px; }
+label.alttab-title { color: #cdd6f4; font-family: "JetBrains Mono", monospace; font-size: 13px; }
+box.alttab-row.selected label.alttab-title { color: #cba6f7; font-weight: bold; }
+"""
+
+
+class AltTabDaemon:
+    def __init__(self, app):
+        self.app = app
+        self.clients = []
+        self.rows = []
+        self.idx = 0
+        self.show_timer = 0
+        self.buf = ""
+
+        display = Gdk.Display.get_default()
+        self.theme = Gtk.IconTheme.get_for_display(display)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.win = Gtk.Window(application=app)
+        self.win.add_css_class("alttab-win")
+        self.win.set_decorated(False)
+        self.win.set_resizable(False)
+        LayerShell.init_for_window(self.win)
+        LayerShell.set_layer(self.win, LayerShell.Layer.OVERLAY)
+        LayerShell.set_keyboard_mode(self.win, LayerShell.KeyboardMode.NONE)
+        LayerShell.set_namespace(self.win, "alttab")
+
+        self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.card.add_css_class("alttab-card")
+        self.card.set_size_request(460, -1)
+        self.win.set_child(self.card)
+
+        self.fd = os.open(FIFO, os.O_RDWR | os.O_NONBLOCK)
+        GLib.io_add_watch(self.fd, GLib.IO_IN, self.on_fifo)
+
+    def resolve_icon(self, cls):
+        for name in (cls, cls.lower(), "application-x-executable"):
+            if name and self.theme.has_icon(name):
+                return name
+        return "application-x-executable"
+
+    def fetch_clients(self):
+        raw = subprocess.check_output(["hyprctl", "clients", "-j"], text=True)
+        items = [c for c in json.loads(raw) if c.get("mapped") and not c.get("hidden")]
+        items.sort(key=lambda c: 99999 if c.get("focusHistoryID", -1) < 0 else c["focusHistoryID"])
+        return items
+
+    def rebuild_ui(self):
+        while (child := self.card.get_first_child()) is not None:
+            self.card.remove(child)
+        self.rows = []
+        for i, c in enumerate(self.clients):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.add_css_class("alttab-row")
+            if i == self.idx:
+                row.add_css_class("selected")
+            icon = Gtk.Image.new_from_icon_name(self.resolve_icon(c.get("class") or "window"))
+            icon.set_pixel_size(22)
+            ws = Gtk.Label(label=f"[{c.get('workspace', {}).get('name', '?')}]")
+            ws.add_css_class("alttab-ws")
+            title_text = (c.get("title") or c.get("class") or "window").replace("\t", " ").replace("\n", " ")
+            lbl = Gtk.Label(label=title_text)
+            lbl.add_css_class("alttab-title")
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_max_width_chars(38)
+            lbl.set_single_line_mode(True)
+            lbl.set_xalign(0)
+            lbl.set_hexpand(True)
+            row.append(icon)
+            row.append(ws)
+            row.append(lbl)
+            self.card.append(row)
+            self.rows.append(row)
+
+    def update_selection(self):
+        for i, row in enumerate(self.rows):
+            if i == self.idx:
+                row.add_css_class("selected")
+            else:
+                row.remove_css_class("selected")
+
+    def show_popup(self):
+        self.show_timer = 0
+        if self.clients:
+            self.rebuild_ui()
+            self.win.present()
+        return False
+
+    def hide_popup(self):
+        if self.show_timer:
+            GLib.source_remove(self.show_timer)
+            self.show_timer = 0
+        self.win.set_visible(False)
+
+    def handle(self, cmd):
+        if cmd in ("next", "prev"):
+            if not self.clients:
+                try:
+                    self.clients = self.fetch_clients()
+                except Exception:
+                    return
+                if not self.clients:
+                    return
+                self.idx = (1 if cmd == "next" else len(self.clients) - 1) if len(self.clients) >= 2 else 0
+                if not self.show_timer:
+                    self.show_timer = GLib.timeout_add(160, self.show_popup)
+            else:
+                step = 1 if cmd == "next" else -1
+                self.idx = (self.idx + step) % len(self.clients)
+                if self.win.get_visible():
+                    self.update_selection()
+                else:
+                    if self.show_timer:
+                        GLib.source_remove(self.show_timer)
+                        self.show_timer = 0
+                    self.show_popup()
+        elif cmd == "commit":
+            addr = self.clients[self.idx]["address"] if self.clients else ""
+            self.clients = []
+            self.rows = []
+            self.hide_popup()
+            if addr:
+                subprocess.Popen(
+                    ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        elif cmd == "cancel":
+            self.clients = []
+            self.rows = []
+            self.hide_popup()
+
+    def on_fifo(self, fd, _cond):
+        try:
+            data = os.read(fd, 4096).decode("utf-8", "ignore")
+        except BlockingIOError:
+            return True
+        self.buf += data
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            cmd = line.strip()
+            if cmd:
+                self.handle(cmd)
+        return True
+
+
+def on_activate(app):
+    app.hold()
+    app._alttab = AltTabDaemon(app)
+
+
+app = Gtk.Application(application_id="org.t480.alttab")
+app.connect("activate", on_activate)
+app.run(None)
+ATD_EOF
+chmod +x "$HOME/.local/bin/alttab-daemon"
+
 backup "$HOME/.local/bin/alttab"
 cat > "$HOME/.local/bin/alttab" <<'AT_EOF'
 #!/usr/bin/env bash
-# MRU window switcher powered by fuzzel with real desktop icons and "..." cutoff.
-set -euo pipefail
-
-clients=$(hyprctl clients -j | jq -c '
-    [.[] | select(.mapped and (.hidden | not))]
-    | sort_by(if .focusHistoryID == 0 then 99998 elif .focusHistoryID < 0 then 99999 else .focusHistoryID end)
-')
-
-count=$(printf '%s\n' "$clients" | jq 'length')
-[ "$count" -ge 1 ] || exit 0
-
-idx=$(
-    printf '%s\n' "$clients" | jq -r '
-        def trunc($n):
-            if length > $n then .[0:($n - 3)] + "..." else . end;
-        .[]
-        | (.class // "window") as $cls
-        | (.title // "" | gsub("[\t\n]"; " ")) as $title
-        | (if ($title | length) > 0 then $title else $cls end) as $raw
-        | "[\(.workspace.name)] \($raw | trunc(34))\u0000icon\u001f\($cls | ascii_downcase)"
-    ' | fuzzel --dmenu --index --width=48 --prompt="switch "
-) || exit 0
-
-[ -z "$idx" ] && exit 0
-addr=$(printf '%s\n' "$clients" | jq -r ".[$idx].address")
-[ -n "$addr" ] && [ "$addr" != "null" ] && hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })" >/dev/null
+# Fast FIFO client for alttab-daemon (auto-starts daemon if not running).
+dir="${XDG_RUNTIME_DIR:-/tmp}"
+fifo="$dir/alttab.fifo"
+lock="$dir/alttab-daemon.lock"
+if [ ! -p "$fifo" ] || [ ! -e "$lock" ] || ( exec 8<"$lock" && flock -n 8 ); then
+    rm -f "$fifo"
+    "$HOME/.local/bin/alttab-daemon" >/dev/null 2>&1 &
+    for _ in $(seq 1 20); do [ -p "$fifo" ] && break; sleep 0.03; done
+fi
+[ -p "$fifo" ] && printf '%s\n' "${1:-next}" > "$fifo"
 AT_EOF
 chmod +x "$HOME/.local/bin/alttab"
 
@@ -536,6 +760,13 @@ for c in jq udiskie file-roller wf-recorder qt6ct gsettings notify-send 7z; do
 done
 # Debian's imv package may ship only imv-wayland / imv-x11, so accept any of them
 command -v imv >/dev/null || command -v imv-wayland >/dev/null || command -v imv-x11 >/dev/null || missing="$missing imv"
+if [ -x /usr/bin/python3 ]; then
+    /usr/bin/python3 -c 'import gi' 2>/dev/null || missing="$missing python3-gi"
+    /usr/bin/python3 -c 'import gi; gi.require_version("Gtk","4.0")' 2>/dev/null || missing="$missing gir1.2-gtk-4.0"
+    /usr/bin/python3 -c 'import gi; gi.require_version("Gtk4LayerShell","1.0")' 2>/dev/null || missing="$missing gir1.2-gtk4layershell-1.0"
+else
+    missing="$missing python3"
+fi
 [ -z "$missing" ] || echo "Missing commands:$missing . Install the extras from section 4 of the guide."
 
 # Optional: HyprMod (GTK settings app, not packaged in Debian). Recent
