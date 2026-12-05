@@ -241,7 +241,7 @@ sudo reboot
 
 ### Make it yours
 
-- Wallpaper: save an image as `~/Pictures/wall.jpg`, then log out and back in.
+- Wallpaper: save an image as `~/Pictures/wall.png` (transparent PNGs keep the `#1e1e2e` backdrop) or `~/Pictures/wall.jpg`, then log out and back in.
 - Scaling: in `hyprland.lua`, change `scale = 1` to `1.25` on 1080p if text is small, or `1.5` on WQHD.
 - Accent color: replace `cba6f7` (mauve) in the config files with another Catppuccin color.
 

@@ -36,7 +36,7 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("sh -c '$HOME/.local/bin/battery-notify'")
     hl.exec_cmd("sh -c '$HOME/.local/bin/alttab-daemon'")
     hl.exec_cmd("wl-paste --watch cliphist store")
-    hl.exec_cmd("sh -c 'if [ -f ~/Pictures/wall.jpg ]; then exec swaybg -i ~/Pictures/wall.jpg -m fill; else exec swaybg -c \"#1e1e2e\"; fi'")
+    hl.exec_cmd("sh -c 'if [ -f ~/Pictures/wall.png ]; then exec swaybg -i ~/Pictures/wall.png -m fit -c \"#1e1e2e\"; elif [ -f ~/Pictures/wall.jpg ]; then exec swaybg -i ~/Pictures/wall.jpg -m fill -c \"#1e1e2e\"; else exec swaybg -c \"#1e1e2e\"; fi'")
 end)
 
 hl.config({
@@ -303,8 +303,12 @@ class AltTabDaemon:
         self.show_timer = 0
         self.buf = ""
 
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            settings.set_property("gtk-icon-theme-name", "Papirus-Dark")
         display = Gdk.Display.get_default()
         self.theme = Gtk.IconTheme.get_for_display(display)
+        self.desktop_icons = self._load_desktop_icons()
         provider = Gtk.CssProvider()
         if hasattr(provider, "load_from_string"):
             provider.load_from_string(CSS)
@@ -337,11 +341,46 @@ class AltTabDaemon:
         self.fd = os.open(FIFO, os.O_RDWR | os.O_NONBLOCK)
         threading.Thread(target=self._fifo_loop, daemon=True).start()
 
-    def resolve_icon(self, cls):
-        for name in (cls, cls.lower(), "application-x-executable"):
+    def _load_desktop_icons(self):
+        mapping = {}
+        try:
+            apps = Gio.DesktopAppInfo.get_all()
+            # Prefer visible apps over NoDisplay helpers; match StartupWMClass > desktop ID > executable
+            apps.sort(key=lambda a: 1 if a.get_nodisplay() else 0)
+            for tier_fn in (
+                lambda a: [a.get_startup_wm_class() or ""],
+                lambda a: [
+                    (a.get_id() or "").removesuffix(".desktop"),
+                    (a.get_id() or "").removesuffix(".desktop").rsplit(".", 1)[-1],
+                ],
+                lambda a: [os.path.basename(a.get_executable() or "")],
+            ):
+                for app_info in apps:
+                    gicon = app_info.get_icon()
+                    if not gicon:
+                        continue
+                    for key in tier_fn(app_info):
+                        k = key.strip().lower()
+                        if k and k not in mapping:
+                            mapping[k] = gicon
+        except Exception:
+            pass
+        return mapping
+
+    def make_icon(self, cls):
+        gicon = self.desktop_icons.get(cls.lower())
+        if gicon is not None:
+            img = Gtk.Image.new_from_gicon(gicon)
+            img.set_pixel_size(22)
+            return img
+        for name in (cls, cls.lower()):
             if name and self.theme.has_icon(name):
-                return name
-        return "application-x-executable"
+                img = Gtk.Image.new_from_icon_name(name)
+                img.set_pixel_size(22)
+                return img
+        img = Gtk.Image.new_from_icon_name("application-x-executable")
+        img.set_pixel_size(22)
+        return img
 
     def fetch_clients(self):
         raw = subprocess.check_output(["hyprctl", "clients", "-j"], text=True)
@@ -358,8 +397,7 @@ class AltTabDaemon:
             row.add_css_class("alttab-row")
             if i == self.idx:
                 row.add_css_class("selected")
-            icon = Gtk.Image.new_from_icon_name(self.resolve_icon(c.get("class") or "window"))
-            icon.set_pixel_size(22)
+            icon = self.make_icon(c.get("class") or "window")
             ws = Gtk.Label(label=f"[{c.get('workspace', {}).get('name', '?')}]")
             ws.add_css_class("alttab-ws")
             title_text = (c.get("title") or c.get("class") or "window").replace("\t", " ").replace("\n", " ")
@@ -494,6 +532,8 @@ if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
     pkill -f "$HOME/.local/bin/alttab-daemon" 2>/dev/null || true
     rm -f "${XDG_RUNTIME_DIR:-/tmp}/alttab.fifo"
     setsid "$HOME/.local/bin/alttab-daemon" >"${XDG_RUNTIME_DIR:-/tmp}/alttab-daemon.log" 2>&1 </dev/null &
+    pkill -x swaybg 2>/dev/null || true
+    setsid sh -c 'if [ -f ~/Pictures/wall.png ]; then exec swaybg -i ~/Pictures/wall.png -m fit -c "#1e1e2e"; elif [ -f ~/Pictures/wall.jpg ]; then exec swaybg -i ~/Pictures/wall.jpg -m fill -c "#1e1e2e"; else exec swaybg -c "#1e1e2e"; fi' >/dev/null 2>&1 </dev/null &
     hyprctl reload >/dev/null 2>&1 || true
     sleep 0.4
     if ! pgrep -f "$HOME/.local/bin/alttab-daemon" >/dev/null; then
@@ -793,6 +833,23 @@ gsettings set org.gnome.desktop.interface cursor-size 24
 THEME_EOF
 
 chmod +x "$HOME"/.local/bin/{osd,battery-notify,rec-toggle,power-menu,apply-theme}
+
+# ---- GTK 3 & GTK 4 settings (Papirus-Dark icons + dark theme immediately) ----
+for d in "$C/gtk-3.0" "$C/gtk-4.0"; do
+    mkdir -p "$d"
+    backup "$d/settings.ini"
+    cat > "$d/settings.ini" <<'GTK_EOF'
+[Settings]
+gtk-application-prefer-dark-theme=1
+gtk-theme-name=Adwaita-dark
+gtk-icon-theme-name=Papirus-Dark
+gtk-cursor-theme-name=Adwaita
+gtk-cursor-theme-size=24
+GTK_EOF
+done
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    "$HOME/.local/bin/apply-theme" >/dev/null 2>&1 || true
+fi
 
 # ---- Qt6 theme (qt6ct, Catppuccin Mocha palette) ----
 backup "$C/qt6ct/qt6ct.conf"
