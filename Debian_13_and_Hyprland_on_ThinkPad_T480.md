@@ -139,7 +139,7 @@ sudo apt install -y waybar fuzzel mako-notifier libnotify-bin kitty swaybg \
   udiskie gvfs gvfs-backends thunar-volman imv file-roller thunar-archive-plugin \
   7zip zip unzip wf-recorder qt6ct gnome-themes-extra adwaita-icon-theme \
   libglib2.0-bin dconf-gsettings-backend \
-  python3-gi gir1.2-gtk-4.0 gir1.2-gtk4layershell-1.0
+  python3-gi gir1.2-gtk-4.0 libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0
 
 # Step 3: login screen
 sudo apt install -y greetd tuigreet

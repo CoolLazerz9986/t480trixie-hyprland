@@ -127,13 +127,17 @@ end)
 hl.define_submap("alttab", function()
     hl.bind("ALT + Tab", at("next"), { repeating = true })
     hl.bind("ALT + SHIFT + Tab", at("prev"), { repeating = true })
+    hl.bind("Tab", at("next"), { repeating = true })
+    hl.bind("SHIFT + Tab", at("prev"), { repeating = true })
     local function commit()
         hl.dispatch(at("commit"))
         hl.dispatch(hl.dsp.submap("reset"))
     end
-    hl.bind("ALT + Alt_L", commit, { release = true, transparent = true })
-    hl.bind("ALT + Alt_R", commit, { release = true, transparent = true })
-    hl.bind("escape", function()
+    for _, mods in ipairs({ "", "ALT + ", "ALT + SHIFT + ", "SHIFT + " }) do
+        hl.bind(mods .. "Alt_L", commit, { release = true, transparent = true })
+        hl.bind(mods .. "Alt_R", commit, { release = true, transparent = true })
+    end
+    hl.bind("Escape", function()
         hl.dispatch(at("cancel"))
         hl.dispatch(hl.dsp.submap("reset"))
     end)
@@ -219,25 +223,50 @@ backup "$HOME/.local/bin/alttab-daemon"
 cat > "$HOME/.local/bin/alttab-daemon" <<'ATD_EOF'
 #!/usr/bin/python3
 """Persistent GTK4 + gtk4-layer-shell Alt+Tab switcher daemon (0% idle CPU)."""
-from ctypes import CDLL
+from ctypes import CDLL, RTLD_GLOBAL
+import ctypes.util
 import fcntl
 import glob
 import json
 import os
+import select
 import stat
 import subprocess
+import sys
+import threading
 
-for _lib in [*glob.glob("/usr/lib/*/libgtk4-layer-shell.so.0"), "libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"]:
+_loaded = False
+_errs = []
+_candidates = []
+for _pat in (
+    "/usr/lib/*/libgtk4-layer-shell*.so*",
+    "/usr/lib/libgtk4-layer-shell*.so*",
+    "/lib/*/libgtk4-layer-shell*.so*",
+    "/usr/local/lib*/libgtk4-layer-shell*.so*",
+):
+    _candidates.extend(sorted(glob.glob(_pat), key=len))
+_found = ctypes.util.find_library("gtk4-layer-shell")
+if _found:
+    _candidates.append(_found)
+_candidates.extend(["libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so.1", "libgtk4-layer-shell.so"])
+
+for _lib in dict.fromkeys(_candidates):
     try:
-        CDLL(_lib)
+        CDLL(_lib, mode=RTLD_GLOBAL)
+        _loaded = True
         break
-    except OSError:
-        pass
+    except OSError as exc:
+        _errs.append(f"{_lib}: {exc}")
+if not _loaded:
+    print("alttab-daemon: could not load libgtk4-layer-shell:", file=sys.stderr)
+    for _e in _errs:
+        print(f"  {_e}", file=sys.stderr)
+    raise SystemExit(1)
 
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gtk4LayerShell", "1.0")
-from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LayerShell, Pango
+from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell as LayerShell, Pango
 
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 FIFO = os.path.join(RUNTIME, "alttab.fifo")
@@ -249,14 +278,7 @@ try:
 except OSError:
     raise SystemExit(0)
 
-if not os.path.exists(FIFO) or not stat.S_ISFIFO(os.stat(FIFO).st_mode):
-    try:
-        os.unlink(FIFO)
-    except FileNotFoundError:
-        pass
-    os.mkfifo(FIFO, 0o600)
-
-CSS = b"""
+CSS = """
 window.alttab-win { background-color: transparent; }
 box.alttab-card {
   background-color: rgba(30, 30, 46, 0.95);
@@ -284,13 +306,17 @@ class AltTabDaemon:
         display = Gdk.Display.get_default()
         self.theme = Gtk.IconTheme.get_for_display(display)
         provider = Gtk.CssProvider()
-        provider.load_from_data(CSS)
+        if hasattr(provider, "load_from_string"):
+            provider.load_from_string(CSS)
+        else:
+            provider.load_from_data(CSS.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         self.win = Gtk.Window(application=app)
         self.win.add_css_class("alttab-win")
         self.win.set_decorated(False)
         self.win.set_resizable(False)
+        self.win.set_hide_on_close(True)
         LayerShell.init_for_window(self.win)
         LayerShell.set_layer(self.win, LayerShell.Layer.OVERLAY)
         LayerShell.set_keyboard_mode(self.win, LayerShell.KeyboardMode.NONE)
@@ -301,8 +327,15 @@ class AltTabDaemon:
         self.card.set_size_request(460, -1)
         self.win.set_child(self.card)
 
+        if not os.path.exists(FIFO) or not stat.S_ISFIFO(os.stat(FIFO).st_mode):
+            try:
+                os.unlink(FIFO)
+            except FileNotFoundError:
+                pass
+            os.mkfifo(FIFO, 0o600)
+
         self.fd = os.open(FIFO, os.O_RDWR | os.O_NONBLOCK)
-        GLib.io_add_watch(self.fd, GLib.IO_IN, self.on_fifo)
+        threading.Thread(target=self._fifo_loop, daemon=True).start()
 
     def resolve_icon(self, cls):
         for name in (cls, cls.lower(), "application-x-executable"):
@@ -354,6 +387,9 @@ class AltTabDaemon:
         self.show_timer = 0
         if self.clients:
             self.rebuild_ui()
+            LayerShell.set_layer(self.win, LayerShell.Layer.OVERLAY)
+            LayerShell.set_keyboard_mode(self.win, LayerShell.KeyboardMode.NONE)
+            self.win.set_visible(True)
             self.win.present()
         return False
 
@@ -368,10 +404,11 @@ class AltTabDaemon:
             if not self.clients:
                 try:
                     self.clients = self.fetch_clients()
-                except Exception:
-                    return
+                except Exception as exc:
+                    print(f"alttab-daemon: fetch_clients failed: {exc}", file=sys.stderr, flush=True)
+                    return False
                 if not self.clients:
-                    return
+                    return False
                 self.idx = (1 if cmd == "next" else len(self.clients) - 1) if len(self.clients) >= 2 else 0
                 if not self.show_timer:
                     self.show_timer = GLib.timeout_add(160, self.show_popup)
@@ -400,19 +437,25 @@ class AltTabDaemon:
             self.clients = []
             self.rows = []
             self.hide_popup()
+        return False
 
-    def on_fifo(self, fd, _cond):
-        try:
-            data = os.read(fd, 4096).decode("utf-8", "ignore")
-        except BlockingIOError:
-            return True
-        self.buf += data
-        while "\n" in self.buf:
-            line, self.buf = self.buf.split("\n", 1)
-            cmd = line.strip()
-            if cmd:
-                self.handle(cmd)
-        return True
+    def _fifo_loop(self):
+        buf = ""
+        while True:
+            select.select([self.fd], [], [])
+            while True:
+                try:
+                    chunk = os.read(self.fd, 4096)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", "ignore")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    cmd = line.strip()
+                    if cmd:
+                        GLib.idle_add(self.handle, cmd)
 
 
 def on_activate(app):
@@ -420,7 +463,7 @@ def on_activate(app):
     app._alttab = AltTabDaemon(app)
 
 
-app = Gtk.Application(application_id="org.t480.alttab")
+app = Gtk.Application(application_id="org.t480.alttab", flags=Gio.ApplicationFlags.NON_UNIQUE)
 app.connect("activate", on_activate)
 app.run(None)
 ATD_EOF
@@ -435,12 +478,29 @@ fifo="$dir/alttab.fifo"
 lock="$dir/alttab-daemon.lock"
 if [ ! -p "$fifo" ] || [ ! -e "$lock" ] || ( exec 8<"$lock" && flock -n 8 ); then
     rm -f "$fifo"
-    "$HOME/.local/bin/alttab-daemon" >/dev/null 2>&1 &
-    for _ in $(seq 1 20); do [ -p "$fifo" ] && break; sleep 0.03; done
+    setsid "$HOME/.local/bin/alttab-daemon" >"$dir/alttab-daemon.log" 2>&1 </dev/null &
+    for _ in $(seq 1 25); do [ -p "$fifo" ] && break; sleep 0.03; done
 fi
-[ -p "$fifo" ] && printf '%s\n' "${1:-next}" > "$fifo"
+if [ ! -p "$fifo" ]; then
+    echo "alttab-daemon failed to start. Log ($dir/alttab-daemon.log):" >&2
+    cat "$dir/alttab-daemon.log" >&2 || true
+    exit 1
+fi
+timeout 1 printf '%s\n' "${1:-next}" > "$fifo"
 AT_EOF
 chmod +x "$HOME/.local/bin/alttab"
+
+if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+    pkill -f "$HOME/.local/bin/alttab-daemon" 2>/dev/null || true
+    rm -f "${XDG_RUNTIME_DIR:-/tmp}/alttab.fifo"
+    setsid "$HOME/.local/bin/alttab-daemon" >"${XDG_RUNTIME_DIR:-/tmp}/alttab-daemon.log" 2>&1 </dev/null &
+    hyprctl reload >/dev/null 2>&1 || true
+    sleep 0.4
+    if ! pgrep -f "$HOME/.local/bin/alttab-daemon" >/dev/null; then
+        echo "Warning: alttab-daemon failed to start. Log:"
+        cat "${XDG_RUNTIME_DIR:-/tmp}/alttab-daemon.log" 2>/dev/null || true
+    fi
+fi
 
 backup "$C/hypr/hypridle.conf"
 cat > "$C/hypr/hypridle.conf" <<'RICE_EOF'
@@ -762,8 +822,8 @@ done
 command -v imv >/dev/null || command -v imv-wayland >/dev/null || command -v imv-x11 >/dev/null || missing="$missing imv"
 if [ -x /usr/bin/python3 ]; then
     /usr/bin/python3 -c 'import gi' 2>/dev/null || missing="$missing python3-gi"
-    /usr/bin/python3 -c 'import gi; gi.require_version("Gtk","4.0")' 2>/dev/null || missing="$missing gir1.2-gtk-4.0"
-    /usr/bin/python3 -c 'import gi; gi.require_version("Gtk4LayerShell","1.0")' 2>/dev/null || missing="$missing gir1.2-gtk4layershell-1.0"
+    /usr/bin/python3 -c 'import gi; gi.require_version("Gtk","4.0"); from gi.repository import Gtk' 2>/dev/null || missing="$missing gir1.2-gtk-4.0"
+    /usr/bin/python3 -c 'import gi; gi.require_version("Gtk4LayerShell","1.0"); from gi.repository import Gtk4LayerShell' 2>/dev/null || missing="$missing gir1.2-gtk4layershell-1.0"
 else
     missing="$missing python3"
 fi
