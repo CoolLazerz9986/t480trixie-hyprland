@@ -111,32 +111,10 @@ hl.bind(mod .. " + P", hl.dsp.window.pseudo())
 hl.bind(mod .. " + Y", hl.dsp.window.pin())
 hl.bind(mod .. " + T", hl.dsp.layout("togglesplit"))
 
--- Alt + Tab like Windows: hold Alt, tap Tab to move through windows (most
--- recently used first), release Alt to switch. Alt + Shift + Tab goes backwards.
--- Escape cancels. Needs the alttab helper written below.
-local function at(cmd) return hl.dsp.exec_cmd("sh -c '$HOME/.local/bin/alttab " .. cmd .. "'") end
-hl.bind("ALT + Tab", function()
-    hl.dispatch(at("next"))
-    hl.dispatch(hl.dsp.submap("alttab"))
-end)
-hl.bind("ALT + SHIFT + Tab", function()
-    hl.dispatch(at("prev"))
-    hl.dispatch(hl.dsp.submap("alttab"))
-end)
-hl.define_submap("alttab", function()
-    hl.bind("ALT + Tab", at("next"), { repeating = true })
-    hl.bind("ALT + SHIFT + Tab", at("prev"), { repeating = true })
-    local function commit()
-        hl.dispatch(at("commit"))
-        hl.dispatch(hl.dsp.submap("reset"))
-    end
-    hl.bind("ALT + Alt_L", commit, { release = true, transparent = true })
-    hl.bind("ALT + Alt_R", commit, { release = true, transparent = true })
-    hl.bind("escape", function()
-        hl.dispatch(at("cancel"))
-        hl.dispatch(hl.dsp.submap("reset"))
-    end)
-end)
+-- Alt + Tab window switcher via fuzzel (MRU order with previous window pre-selected,
+-- real Papirus desktop icons, and single-line cutoff). Needs ~/.local/bin/alttab.
+hl.bind("ALT + Tab", hl.dsp.exec_cmd("sh -c '$HOME/.local/bin/alttab'"))
+hl.bind("ALT + SHIFT + Tab", hl.dsp.exec_cmd("sh -c '$HOME/.local/bin/alttab'"))
 
 -- Searchable window menu (all workspaces): Super + Shift + Tab
 hl.bind(mod .. " + SHIFT + Tab", hl.dsp.exec_cmd("sh -c '$HOME/.local/bin/window-switcher'"))
@@ -207,85 +185,36 @@ hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })"
 SW_EOF
 chmod +x "$HOME/.local/bin/window-switcher"
 
-# Alt + Tab helper (hold Alt, tap Tab, release Alt), needs jq and mako
+# Alt + Tab window switcher (fuzzel with Papirus desktop icons, MRU order, single-line cutoff), needs jq
 backup "$HOME/.local/bin/alttab"
 cat > "$HOME/.local/bin/alttab" <<'AT_EOF'
 #!/usr/bin/env bash
-# Windows-style Alt + Tab helper. Called by Hyprland: alttab next | prev | show | commit | cancel
-#   next / prev  step through windows (most recently used first)
-#   commit       focus the selected window (runs when Alt is released)
-#   cancel       close the list without switching (Escape)
-set -u
-shopt -u patsub_replacement 2>/dev/null   # keep "&" literal in the replacements below
-dir="${XDG_RUNTIME_DIR:-/tmp}"
-state="$dir/alttab.state"   # line 1: selected index, line 2: notification id, then "address<TAB>label" per window
-exec 9>"$dir/alttab.lock"
-flock 9
+# MRU window switcher powered by fuzzel with real desktop icons and "..." cutoff.
+set -euo pipefail
 
-build() {
-    hyprctl clients -j | jq -r '
-        [.[] | select(.mapped and (.hidden | not))]
-        | sort_by(if .focusHistoryID < 0 then 99999 else .focusHistoryID end)
-        | .[]
-        | "\(.address)\t[\(.workspace.name)] \(.class) — \(.title | gsub("[\t\n]"; " ") | .[0:60])"'
-}
+clients=$(hyprctl clients -j | jq -c '
+    [.[] | select(.mapped and (.hidden | not))]
+    | sort_by(if .focusHistoryID == 0 then 99998 elif .focusHistoryID < 0 then 99999 else .focusHistoryID end)
+')
 
-render() {
-    [ -f "$state" ] || return 0
-    local idx id n=0 body="" addr label newid
-    idx=$(sed -n 1p "$state"); id=$(sed -n 2p "$state")
-    while IFS=$'\t' read -r addr label; do
-        label=${label//&/"&amp;"}; label=${label//</"&lt;"}; label=${label//>/"&gt;"}
-        if [ "$n" -eq "$idx" ]; then body+="▶ $label"$'\n'; else body+="   $label"$'\n'; fi
-        n=$((n + 1))
-    done < <(tail -n +3 "$state")
-    newid=$(notify-send -p -r "${id:-0}" -t 0 -u low "Switch window" "${body%$'\n'}") || return 0
-    [ -f "$state" ] && sed -i "2s/.*/${newid:-0}/" "$state"
-}
+count=$(printf '%s\n' "$clients" | jq 'length')
+[ "$count" -ge 1 ] || exit 0
 
-close_list() {
-    local id
-    id=$(sed -n 2p "$state" 2>/dev/null)
-    [ -n "$id" ] && [ "$id" != 0 ] && makoctl dismiss -n "$id" >/dev/null 2>&1
-    rm -f "$state"
-}
+idx=$(
+    printf '%s\n' "$clients" | jq -r '
+        def trunc($n):
+            if length > $n then .[0:($n - 3)] + "..." else . end;
+        .[]
+        | (.class // "window") as $cls
+        | (.title // "" | gsub("[\t\n]"; " ")) as $title
+        | (if ($title | length) > 0 then $title else $cls end) as $raw
+        | "[\(.workspace.name)] \($raw | trunc(34))\u0000icon\u001f\($cls | ascii_downcase)"
+    ' | fuzzel --dmenu --index --width=48 --prompt="switch "
+) || exit 0
 
-case "${1:-}" in
-    next|prev)
-        if [ ! -f "$state" ]; then
-            list=$(build)
-            count=$(printf '%s\n' "$list" | grep -c .)
-            [ "$count" -ge 1 ] || exit 0
-            idx=0
-            if [ "$count" -ge 2 ]; then
-                [ "$1" = next ] && idx=1 || idx=$((count - 1))
-            fi
-            printf '%s\n0\n%s\n' "$idx" "$list" > "$state"
-            # Show the list only if Alt is still held after a moment,
-            # so a quick Alt + Tab tap switches without any flash.
-            ( exec 9>&-; sleep 0.2; exec "$0" show ) >/dev/null 2>&1 &
-            exit 0
-        fi
-        count=$(( $(wc -l < "$state") - 2 ))
-        idx=$(sed -n 1p "$state")
-        if [ "$1" = next ]; then idx=$(( (idx + 1) % count )); else idx=$(( (idx - 1 + count) % count )); fi
-        sed -i "1s/.*/$idx/" "$state"
-        render
-        ;;
-    show)
-        render
-        ;;
-    commit)
-        [ -f "$state" ] || exit 0
-        idx=$(sed -n 1p "$state")
-        addr=$(sed -n "$((idx + 3))p" "$state" | cut -f1)
-        close_list
-        [ -n "$addr" ] && hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })" >/dev/null
-        ;;
-    cancel)
-        close_list
-        ;;
-esac
+[ -z "$idx" ] && exit 0
+addr=$(printf '%s\n' "$clients" | jq -r ".[$idx].address")
+[ -n "$addr" ] && [ "$addr" != "null" ] && hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })" >/dev/null
 AT_EOF
 chmod +x "$HOME/.local/bin/alttab"
 
