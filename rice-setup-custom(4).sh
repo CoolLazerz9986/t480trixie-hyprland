@@ -38,6 +38,7 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("sh -c '$HOME/.local/bin/battery-notify'")
     hl.exec_cmd("sh -c '$HOME/.local/bin/alttab-daemon'")
     hl.exec_cmd("wl-paste --watch cliphist store")
+    hl.exec_cmd("sh -c 'command -v opensnitch-ui >/dev/null 2>&1 && sleep 2 && exec env QT_QPA_PLATFORMTHEME=qt5ct opensnitch-ui'")
     hl.exec_cmd("sh -c 'if [ -f ~/Pictures/wall.png ]; then exec swaybg -i ~/Pictures/wall.png -m fit -c \"#1e1e2e\"; elif [ -f ~/Pictures/wall.jpg ]; then exec swaybg -i ~/Pictures/wall.jpg -m fill -c \"#1e1e2e\"; elif [ -f ~/Pictures/wall.jpeg ]; then exec swaybg -i ~/Pictures/wall.jpeg -m fill -c \"#1e1e2e\"; else exec swaybg -c \"#1e1e2e\"; fi'")
 end)
 
@@ -75,6 +76,20 @@ hl.animation({ leaf = "workspaces", enabled = true, speed = 3, bezier = "smooth"
 
 hl.layer_rule({ match = { namespace = "power-menu" }, no_anim = true })
 hl.layer_rule({ match = { namespace = "alttab" }, no_anim = true })
+
+-- OpenSnitch (Qt UI, class "opensnitch_ui"): never tile its windows.
+hl.window_rule({ name = "opensnitch-float", match = { class = "^(opensnitch_ui)$" }, float = true })
+-- The connection prompt (title "OpenSnitch"): keep its own compact size, park it
+-- top-right under waybar and show it on every workspace. The stats window
+-- ("OpenSnitch Network Statistics") does not match and just floats normally.
+-- Fallback if the corner placement misbehaves: replace `move = ...` with `center = true`.
+hl.window_rule({
+    name = "opensnitch-prompt",
+    match = { class = "^(opensnitch_ui)$", title = "^OpenSnitch( v[0-9.]+)?$" },
+    float = true,
+    pin = true,
+    move = { "monitor_w - window_w - 14", 52 },
+})
 
 hl.gesture({ fingers = 3, direction = "horizontal", action = "workspace" })
 
@@ -1991,6 +2006,27 @@ inactive_colors=#ffcdd6f4, #ff313244, #ff45475a, #ff3b3d4f, #ff11111b, #ff1e1e2e
 disabled_colors=#ff6c7086, #ff313244, #ff45475a, #ff3b3d4f, #ff11111b, #ff1e1e2e, #ff6c7086, #fff5e0dc, #ff6c7086, #ff1e1e2e, #ff181825, #ff11111b, #ff45475a, #ff6c7086, #ff6c7086, #ff6c7086, #ff313244, #ff000000, #ff313244, #ff6c7086, #ff6c7086, #ff45475a
 QTC_EOF
 
+# ---- Qt5 theme (qt5ct) — OpenSnitch's UI is Qt5 on Debian 13; same Catppuccin palette ----
+mkdir -p "$C/qt5ct/colors"
+backup "$C/qt5ct/qt5ct.conf"
+cat > "$C/qt5ct/qt5ct.conf" <<QT5_EOF
+[Appearance]
+color_scheme_path=$HOME/.config/qt5ct/colors/catppuccin-mocha.conf
+custom_palette=true
+icon_theme=Papirus-Dark
+standard_dialogs=default
+style=Fusion
+QT5_EOF
+
+# Qt5 palettes have 21 roles (Qt6 added a 22nd, "Accent"), so this is the qt6ct list minus its last entry.
+backup "$C/qt5ct/colors/catppuccin-mocha.conf"
+cat > "$C/qt5ct/colors/catppuccin-mocha.conf" <<'QT5C_EOF'
+[ColorScheme]
+active_colors=#ffcdd6f4, #ff313244, #ff45475a, #ff3b3d4f, #ff11111b, #ff1e1e2e, #ffcdd6f4, #fff5e0dc, #ffcdd6f4, #ff1e1e2e, #ff181825, #ff11111b, #ffcba6f7, #ff1e1e2e, #ff89b4fa, #ffb4befa, #ff313244, #ff000000, #ff313244, #ffcdd6f4, #ff6c7086
+inactive_colors=#ffcdd6f4, #ff313244, #ff45475a, #ff3b3d4f, #ff11111b, #ff1e1e2e, #ffcdd6f4, #fff5e0dc, #ffcdd6f4, #ff1e1e2e, #ff181825, #ff11111b, #ffcba6f7, #ff1e1e2e, #ff89b4fa, #ffb4befa, #ff313244, #ff000000, #ff313244, #ffcdd6f4, #ff6c7086
+disabled_colors=#ff6c7086, #ff313244, #ff45475a, #ff3b3d4f, #ff11111b, #ff1e1e2e, #ff6c7086, #fff5e0dc, #ff6c7086, #ff1e1e2e, #ff181825, #ff11111b, #ff45475a, #ff6c7086, #ff6c7086, #ff6c7086, #ff313244, #ff000000, #ff313244, #ff6c7086, #ff6c7086
+QT5C_EOF
+
 # Check that the packages from the guide are installed
 missing=""
 for c in jq udiskie file-roller wf-recorder qt6ct gsettings notify-send 7z; do
@@ -2829,6 +2865,217 @@ echo "To remove everything in one command: ~/.local/bin/apply-bootsplash --unins
 BS_EOF
 chmod +x "$HOME/.local/bin/apply-bootsplash"
 
+# ---- Firewall stack: ufw + gufw (inbound) and OpenSnitch (outbound, per-app) ----
+backup "$HOME/.local/bin/apply-firewall"
+cat > "$HOME/.local/bin/apply-firewall" <<'FW_EOF'
+#!/usr/bin/env bash
+# Installs and configures the firewall stack (Debian 13). Run as your normal user; safe to re-run.
+#   ufw + gufw    inbound firewall and its GUI
+#   OpenSnitch    outbound per-application firewall (daemon + tray UI)
+#
+# Optional overrides (environment):
+#   OS_ACTION=deny|allow|reject        what a prompt does when you don't answer in time   (default: deny)
+#   OS_DURATION=always|until-restart|once   duration pre-selected in the prompt            (default: always)
+#   OS_TIMEOUT=30                      seconds before the prompt applies OS_ACTION         (default: 30)
+#   OS_SEED_RULES=1|0                  baseline allow rules for system services            (default: 1)
+#   OS_UFW_ENABLE=1|0                  turn ufw on: deny incoming, allow outgoing          (default: 1)
+set -euo pipefail
+
+OS_ACTION="${OS_ACTION:-deny}"
+OS_DURATION="${OS_DURATION:-always}"
+OS_TIMEOUT="${OS_TIMEOUT:-30}"
+OS_SEED_RULES="${OS_SEED_RULES:-1}"
+OS_UFW_ENABLE="${OS_UFW_ENABLE:-1}"
+
+case "$OS_ACTION" in deny|allow|reject) ;; *) echo "Invalid OS_ACTION '$OS_ACTION' (deny|allow|reject)." >&2; exit 1 ;; esac
+case "$OS_DURATION" in always|until-restart|once) ;; *) echo "Invalid OS_DURATION '$OS_DURATION' (always|until-restart|once)." >&2; exit 1 ;; esac
+[[ "$OS_TIMEOUT" =~ ^[0-9]+$ ]] || { echo "OS_TIMEOUT must be a whole number of seconds." >&2; exit 1; }
+
+echo "Installing ufw, gufw and OpenSnitch..."
+sudo apt-get update -qq
+# qtwayland5 = native Wayland for the Qt5 UI; qt5ct = Catppuccin theme for it
+sudo apt-get install -y ufw gufw opensnitch python3-opensnitch-ui qtwayland5 qt5ct
+
+# --- gufw launcher for Hyprland ---
+# gufw runs its GUI as root via pkexec, and pkexec drops WAYLAND_DISPLAY / XDG_RUNTIME_DIR,
+# so on Wayland the window never opens. This wrapper passes them through (and the dark theme,
+# since root doesn't read your GTK settings). Needs a polkit agent: hyprpolkitagent is started
+# by hyprland.lua. Fallback if native Wayland misbehaves: GUFW_XHOST=1 gufw-wayland
+# (grants root X access to your XWayland session only while gufw is open).
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+cat > "$HOME/.local/bin/gufw-wayland" <<'GW_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+user="$(id -un)"
+if [ "${GUFW_XHOST:-0}" = 1 ]; then
+    command -v xhost >/dev/null || { echo "xhost missing: sudo apt install x11-xserver-utils" >&2; exit 1; }
+    xhost +si:localuser:root >/dev/null
+    trap 'xhost -si:localuser:root >/dev/null' EXIT
+    pkexec gufw-pkexec "$user"
+else
+    pkexec env \
+        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:?not in a Wayland session}" \
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:?not in a Wayland session}" \
+        GDK_BACKEND=wayland GTK_THEME=Adwaita:dark \
+        gufw-pkexec "$user"
+fi
+GW_EOF
+chmod +x "$HOME/.local/bin/gufw-wayland"
+# Point the app-launcher entry (fuzzel) at the wrapper; a user-level .desktop overrides the system one.
+if [ -f /usr/share/applications/gufw.desktop ]; then
+    sed "s|^Exec=.*|Exec=$HOME/.local/bin/gufw-wayland|" /usr/share/applications/gufw.desktop \
+        > "$HOME/.local/share/applications/gufw.desktop"
+fi
+
+# --- ufw (gufw is just a front-end for it; it asks for your password via polkit) ---
+if [ "$OS_UFW_ENABLE" = 1 ]; then
+    if ! sudo ufw status | grep -q '^Status: active'; then
+        sudo ufw default deny incoming
+        sudo ufw default allow outgoing
+        sudo ufw --force enable
+    fi
+    sudo systemctl enable ufw >/dev/null 2>&1 || true
+fi
+
+# --- OpenSnitch baseline rules: system plumbing only, so a missed prompt can't cut your network ---
+if [ "$OS_SEED_RULES" = 1 ]; then
+    sudo install -d -m 0755 /etc/opensnitchd/rules
+    now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    sed "s/@NOW@/$now/g" <<'RULE_EOF' | sudo tee /etc/opensnitchd/rules/allow-system-essentials.json >/dev/null
+{
+  "created": "@NOW@",
+  "updated": "@NOW@",
+  "name": "allow-system-essentials",
+  "description": "Network management, DNS, time sync and apt (installed by apply-firewall)",
+  "enabled": true,
+  "precedence": false,
+  "nolog": false,
+  "action": "allow",
+  "duration": "always",
+  "operator": {
+    "type": "regexp",
+    "operand": "process.path",
+    "sensitive": false,
+    "data": "^(/usr/sbin/NetworkManager|/usr/sbin/wpa_supplicant|/usr/lib/systemd/systemd-(resolved|timesyncd|networkd)|/usr/lib/apt/methods/.+|/usr/bin/apt(-get)?)$",
+    "list": []
+  }
+}
+RULE_EOF
+    sudo chmod 0644 /etc/opensnitchd/rules/allow-system-essentials.json
+fi
+
+sudo systemctl enable --now opensnitch
+
+# --- OpenSnitch UI defaults (~/.config/opensnitch/settings.conf, [global]) ---
+# The UI rewrites this file on exit, so close it first and start it again afterwards.
+ui_was_running=0
+if pgrep -f 'bin/opensnitch-ui' >/dev/null 2>&1; then
+    ui_was_running=1
+    pkill -f 'bin/opensnitch-ui' || true
+    sleep 1
+fi
+
+/usr/bin/python3 - "$OS_ACTION" "$OS_DURATION" "$OS_TIMEOUT" <<'OSPY_EOF'
+import glob, os, sys
+import xml.etree.ElementTree as ET
+
+action, duration, timeout = sys.argv[1:4]
+
+# The settings store combo-box *indexes*, and upstream has reordered the duration list
+# between releases (a "12h" entry was added). So read the order from the installed UI.
+ui_files = glob.glob("/usr/lib/python3*/dist-packages/opensnitch/res/preferences.ui")
+
+def combo_items(widget):
+    for path in ui_files:
+        try:
+            root = ET.parse(path).getroot()
+        except (ET.ParseError, OSError):
+            continue
+        for w in root.iter("widget"):
+            if w.get("class") == "QComboBox" and w.get("name") == widget:
+                items = []
+                for it in w.findall("item"):
+                    s = it.find("./property[@name='text']/string")
+                    items.append((s.text or "").strip().lower() if s is not None else "")
+                return items
+    return []
+
+def index_of(items, *needles):
+    for i, text in enumerate(items):
+        if any(n in text for n in needles):
+            return i
+    return None
+
+action_items = combo_items("comboUIAction")
+dur_items = combo_items("comboUIDuration")
+
+a_idx = index_of(action_items, action)
+if a_idx is None:                       # long-stable order: deny, allow, reject
+    a_idx = {"deny": 0, "allow": 1, "reject": 2}[action]
+
+needles = {"always": ("always", "forever"),
+           "until-restart": ("until restart", "until reboot"),
+           "once": ("once",)}[duration]
+d_idx = index_of(dur_items, *needles)
+
+values = {"default_action": a_idx, "default_timeout": int(timeout)}
+if d_idx is not None:
+    values["default_duration"] = d_idx
+else:
+    print("Warning: could not read the duration list from the installed UI; set "
+          "Preferences > Pop-ups > Duration yourself.", file=sys.stderr)
+
+def set_keys(path, section, vals):
+    lines = open(path, encoding="utf-8").read().splitlines() if os.path.exists(path) else []
+    hdr = "[%s]" % section
+    out, in_sec, found, seen = [], False, False, set()
+    def flush():
+        for k, v in vals.items():
+            if k not in seen:
+                out.append("%s=%s" % (k, v))
+                seen.add(k)
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if in_sec:
+                flush()
+            in_sec = (s == hdr)
+            found = found or in_sec
+        elif in_sec and "=" in s and s[0] not in ";#":
+            k = s.split("=", 1)[0].strip()
+            if k in vals:
+                out.append("%s=%s" % (k, vals[k]))
+                seen.add(k)
+                continue
+        out.append(ln)
+    if in_sec:
+        flush()
+    if not found:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(hdr)
+        flush()
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+
+conf = os.path.expanduser("~/.config/opensnitch/settings.conf")
+os.makedirs(os.path.dirname(conf), exist_ok=True)
+set_keys(conf, "global", values)
+print("OpenSnitch UI defaults written to %s: %s" % (conf, values))
+OSPY_EOF
+
+if [ "$ui_was_running" = 1 ] || { [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; }; then
+    setsid env QT_QPA_PLATFORMTHEME=qt5ct opensnitch-ui >/dev/null 2>&1 </dev/null &
+fi
+
+echo
+echo "ufw:       $(sudo ufw status | head -n1)"
+echo "opensnitch: $(systemctl is-active opensnitch)"
+echo "Open the firewall GUI with: gufw-wayland (or fuzzel > Firewall Configuration). OpenSnitch lives in the waybar tray."
+echo "Prompt answers are saved as rules in /etc/opensnitchd/rules/ (edit them from the OpenSnitch window > Rules tab)."
+FW_EOF
+chmod +x "$HOME/.local/bin/apply-firewall"
+
 
 if [ -t 0 ]; then
     if ! command -v gtkgreet >/dev/null 2>&1 || ! command -v cage >/dev/null 2>&1 \
@@ -2846,6 +3093,17 @@ if [ -t 0 ]; then
     fi
 else
     echo "Run ~/.local/bin/apply-greeter to install the Catppuccin Mocha boot login screen into /etc/greetd."
+fi
+
+if [ -t 0 ]; then
+    printf "Install firewall stack (gufw + OpenSnitch with compact floating prompts)? [Y/n] "
+    read -r fw_ans || true
+    case "${fw_ans:-Y}" in
+        [Yy]*|"") "$HOME/.local/bin/apply-firewall" || echo "Firewall setup did not finish; run ~/.local/bin/apply-firewall anytime." ;;
+        *) echo "Skipped firewall setup; run ~/.local/bin/apply-firewall anytime." ;;
+    esac
+else
+    echo "Run ~/.local/bin/apply-firewall to install gufw + OpenSnitch."
 fi
 
 if [ -t 0 ]; then
