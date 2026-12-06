@@ -38,7 +38,7 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("sh -c '$HOME/.local/bin/battery-notify'")
     hl.exec_cmd("sh -c '$HOME/.local/bin/alttab-daemon'")
     hl.exec_cmd("wl-paste --watch cliphist store")
-    hl.exec_cmd("sh -c 'if [ -f ~/Pictures/wall.png ]; then exec swaybg -i ~/Pictures/wall.png -m fit -c \"#1e1e2e\"; elif [ -f ~/Pictures/wall.jpg ]; then exec swaybg -i ~/Pictures/wall.jpg -m fill -c \"#1e1e2e\"; else exec swaybg -c \"#1e1e2e\"; fi'")
+    hl.exec_cmd("sh -c 'if [ -f ~/Pictures/wall.png ]; then exec swaybg -i ~/Pictures/wall.png -m fit -c \"#1e1e2e\"; elif [ -f ~/Pictures/wall.jpg ]; then exec swaybg -i ~/Pictures/wall.jpg -m fill -c \"#1e1e2e\"; elif [ -f ~/Pictures/wall.jpeg ]; then exec swaybg -i ~/Pictures/wall.jpeg -m fill -c \"#1e1e2e\"; else exec swaybg -c \"#1e1e2e\"; fi'")
 end)
 
 hl.config({
@@ -73,6 +73,9 @@ hl.animation({ leaf = "windows", enabled = true, speed = 4, bezier = "smooth", s
 hl.animation({ leaf = "fade", enabled = true, speed = 3, bezier = "smooth" })
 hl.animation({ leaf = "workspaces", enabled = true, speed = 3, bezier = "smooth", style = "slide" })
 
+hl.layer_rule({ match = { namespace = "power-menu" }, no_anim = true })
+hl.layer_rule({ match = { namespace = "alttab" }, no_anim = true })
+
 hl.gesture({ fingers = 3, direction = "horizontal", action = "workspace" })
 
 -- Apps and session
@@ -91,9 +94,9 @@ hl.bind(mod .. " + SHIFT + Escape", hl.dsp.exec_cmd("systemctl suspend"))
 hl.bind(mod .. " + CTRL + SHIFT + Escape", hl.dsp.exec_cmd("systemctl poweroff"))
 hl.bind(mod .. " + SHIFT + R", hl.dsp.exec_cmd("sh -c '$HOME/.local/bin/rec-toggle'"))
 hl.bind(mod .. " + CTRL + R", hl.dsp.exec_cmd("sh -c '$HOME/.local/bin/rec-toggle full'"))
-hl.bind(mod .. " + V", hl.dsp.exec_cmd("cliphist list | fuzzel --dmenu | cliphist decode | wl-copy"))
-hl.bind("Print", hl.dsp.exec_cmd("grim ~/Pictures/Screenshots/$(date +%F_%H-%M-%S).png"))
-hl.bind(mod .. " + SHIFT + S", hl.dsp.exec_cmd("grim -g \"$(slurp)\" - | wl-copy"))
+hl.bind(mod .. " + V", hl.dsp.exec_cmd("sh -c 'sel=$(cliphist list | fuzzel --dmenu) && [ -n \"$sel\" ] && printf \"%s\\n\" \"$sel\" | cliphist decode | wl-copy'"))
+hl.bind("Print", hl.dsp.exec_cmd("sh -c 'mkdir -p \"$HOME/Pictures/Screenshots\" && grim \"$HOME/Pictures/Screenshots/$(date +%F_%H-%M-%S).png\"'"))
+hl.bind(mod .. " + SHIFT + S", hl.dsp.exec_cmd("sh -c 'g=$(slurp) && [ -n \"$g\" ] && grim -g \"$g\" - | wl-copy'"))
 
 -- Focus and move: H J K L
 for key, dir in pairs({ H = "left", J = "down", K = "up", L = "right" }) do
@@ -137,10 +140,12 @@ hl.define_submap("alttab", function()
         hl.bind(mods .. "Alt_L", commit, { release = true, transparent = true })
         hl.bind(mods .. "Alt_R", commit, { release = true, transparent = true })
     end
-    hl.bind("Escape", function()
-        hl.dispatch(at("cancel"))
-        hl.dispatch(hl.dsp.submap("reset"))
-    end)
+    for _, esc in ipairs({ "Escape", "ALT + Escape", "ALT + SHIFT + Escape" }) do
+        hl.bind(esc, function()
+            hl.dispatch(at("cancel"))
+            hl.dispatch(hl.dsp.submap("reset"))
+        end)
+    end
 end)
 
 -- Searchable window menu (all workspaces): Super + Shift + Tab
@@ -176,7 +181,7 @@ hl.bind(mod .. " + SHIFT + N", hl.dsp.exec_cmd("makoctl restore"))
 
 -- More screenshots
 hl.bind(mod .. " + Print", hl.dsp.exec_cmd("grim - | wl-copy"))
-hl.bind(mod .. " + ALT + S", hl.dsp.exec_cmd("grim -g \"$(slurp)\" ~/Pictures/Screenshots/$(date +%F_%H-%M-%S).png"))
+hl.bind(mod .. " + ALT + S", hl.dsp.exec_cmd("sh -c 'g=$(slurp) && [ -n \"$g\" ] && mkdir -p \"$HOME/Pictures/Screenshots\" && grim -g \"$g\" \"$HOME/Pictures/Screenshots/$(date +%F_%H-%M-%S).png\"'"))
 
 -- Media (playerctl)
 hl.bind("XF86AudioPlay", hl.dsp.exec_cmd("playerctl play-pause"), { locked = true })
@@ -203,7 +208,8 @@ backup "$HOME/.local/bin/window-switcher"
 cat > "$HOME/.local/bin/window-switcher" <<'SW_EOF'
 #!/usr/bin/env bash
 clients=$(hyprctl clients -j | jq '[.[] | select(.mapped)]')
-idx=$(echo "$clients" \
+[ "$(printf '%s\n' "$clients" | jq 'length')" -gt 0 ] || exit 0
+idx=$(printf '%s\n' "$clients" \
   | jq -r '
       def trunc($n): if length > $n then .[0:($n - 3)] + "..." else . end;
       .[]
@@ -211,8 +217,9 @@ idx=$(echo "$clients" \
       | (.title // "" | gsub("[\t\n]"; " ")) as $title
       | "[\(.workspace.name)] \($title | trunc(38))\u0000icon\u001f\($cls | ascii_downcase)"' \
   | fuzzel --dmenu --index --width=48 --prompt "window ")
-[ -z "$idx" ] && exit 0
-addr=$(echo "$clients" | jq -r ".[$idx].address")
+[[ "$idx" =~ ^[0-9]+$ ]] || exit 0
+addr=$(printf '%s\n' "$clients" | jq -r ".[$idx].address // empty")
+[ -n "$addr" ] || exit 0
 hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })"
 SW_EOF
 chmod +x "$HOME/.local/bin/window-switcher"
@@ -267,7 +274,8 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gtk4LayerShell", "1.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell as LayerShell, Pango
 
-RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/alttab-{os.getuid()}"
+os.makedirs(RUNTIME, mode=0o700, exist_ok=True)
 FIFO = os.path.join(RUNTIME, "alttab.fifo")
 LOCK = os.path.join(RUNTIME, "alttab-daemon.lock")
 
@@ -278,7 +286,8 @@ except OSError:
     raise SystemExit(0)
 
 CSS = """
-window.alttab-win { background-color: transparent; }
+window.alttab-win,
+window.alttab-win.background { background-color: transparent; background-image: none; box-shadow: none; }
 box.alttab-card {
   background-color: rgba(30, 30, 46, 0.95);
   border: 2px solid #cba6f7;
@@ -509,20 +518,21 @@ backup "$HOME/.local/bin/alttab"
 cat > "$HOME/.local/bin/alttab" <<'AT_EOF'
 #!/usr/bin/env bash
 # Fast FIFO client for alttab-daemon (auto-starts daemon if not running).
-dir="${XDG_RUNTIME_DIR:-/tmp}"
+dir="${XDG_RUNTIME_DIR:-/tmp/alttab-$(id -u)}"
+mkdir -p "$dir" && chmod 700 "$dir" 2>/dev/null || true
 fifo="$dir/alttab.fifo"
 lock="$dir/alttab-daemon.lock"
-if [ ! -p "$fifo" ] || [ ! -e "$lock" ] || ( exec 8<"$lock" && flock -n 8 ); then
+if [ ! -e "$lock" ] || ( exec 8<"$lock" && flock -n 8 ); then
     rm -f "$fifo"
     setsid "$HOME/.local/bin/alttab-daemon" >"$dir/alttab-daemon.log" 2>&1 </dev/null &
-    for _ in $(seq 1 25); do [ -p "$fifo" ] && break; sleep 0.03; done
 fi
+for _ in $(seq 1 40); do [ -p "$fifo" ] && break; sleep 0.025; done
 if [ ! -p "$fifo" ]; then
     echo "alttab-daemon failed to start. Log ($dir/alttab-daemon.log):" >&2
     cat "$dir/alttab-daemon.log" >&2 || true
     exit 1
 fi
-timeout 1 printf '%s\n' "${1:-next}" > "$fifo"
+timeout 1 sh -c 'printf "%s\n" "$1" > "$2"' _ "${1:-next}" "$fifo"
 AT_EOF
 chmod +x "$HOME/.local/bin/alttab"
 
@@ -537,10 +547,17 @@ fi
 
 if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
     pkill -f "$HOME/.local/bin/alttab-daemon" 2>/dev/null || true
-    rm -f "${XDG_RUNTIME_DIR:-/tmp}/alttab.fifo"
-    setsid "$HOME/.local/bin/alttab-daemon" >"${XDG_RUNTIME_DIR:-/tmp}/alttab-daemon.log" 2>&1 </dev/null &
+    for _ in $(seq 1 20); do
+        pgrep -f "$HOME/.local/bin/alttab-daemon" >/dev/null || break
+        sleep 0.05
+    done
+    runtime_dir="${XDG_RUNTIME_DIR:-/tmp/alttab-$(id -u)}"
+    rm -f "$runtime_dir/alttab.fifo"
+    setsid "$HOME/.local/bin/alttab-daemon" >"$runtime_dir/alttab-daemon.log" 2>&1 </dev/null &
+    pkill -f "$HOME/.local/bin/battery-notify" 2>/dev/null || true
+    setsid "$HOME/.local/bin/battery-notify" >/dev/null 2>&1 </dev/null &
     pkill -x swaybg 2>/dev/null || true
-    setsid sh -c 'if [ -f ~/Pictures/wall.png ]; then exec swaybg -i ~/Pictures/wall.png -m fit -c "#1e1e2e"; elif [ -f ~/Pictures/wall.jpg ]; then exec swaybg -i ~/Pictures/wall.jpg -m fill -c "#1e1e2e"; else exec swaybg -c "#1e1e2e"; fi' >/dev/null 2>&1 </dev/null &
+    setsid sh -c 'if [ -f ~/Pictures/wall.png ]; then exec swaybg -i ~/Pictures/wall.png -m fit -c "#1e1e2e"; elif [ -f ~/Pictures/wall.jpg ]; then exec swaybg -i ~/Pictures/wall.jpg -m fill -c "#1e1e2e"; elif [ -f ~/Pictures/wall.jpeg ]; then exec swaybg -i ~/Pictures/wall.jpeg -m fill -c "#1e1e2e"; else exec swaybg -c "#1e1e2e"; fi' >/dev/null 2>&1 </dev/null &
     hyprctl reload >/dev/null 2>&1 || true
     sleep 0.4
     if ! pgrep -f "$HOME/.local/bin/alttab-daemon" >/dev/null; then
@@ -1191,7 +1208,7 @@ cat > "$HOME/.local/bin/osd" <<'OSD_EOF'
 #!/usr/bin/env bash
 # Volume / brightness with an on-screen popup (a mako notification with a bar).
 pop() { notify-send -t 1500 -h string:x-canonical-private-synchronous:osd -h int:value:"$2" "$1"; }
-case "$1 ${2:-}" in
+case "${1:-} ${2:-}" in
   "volume up")       wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+ ;;
   "volume down")     wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- ;;
   "volume mute")     wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle ;;
@@ -1199,16 +1216,17 @@ case "$1 ${2:-}" in
   "brightness up")   brightnessctl -q set 5%+ ;;
   "brightness down") brightnessctl -q set 5%- ;;
 esac
-case "$1" in
+case "${1:-}" in
   volume)
-    out=$(wpctl get-volume @DEFAULT_AUDIO_SINK@)
-    vol=$(awk '{printf "%.0f", $2*100}' <<<"$out")
-    if [[ "$out" == *MUTED* ]]; then pop "Volume muted" 0; else pop "Volume ${vol}%" "$vol"; fi ;;
+    out=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null) || exit 0
+    vol=$(LC_ALL=C awk '{printf "%.0f", $2*100}' <<<"$out")
+    if [[ "$out" == *MUTED* ]]; then pop "Volume muted" 0; elif [[ "$vol" =~ ^[0-9]+$ ]]; then pop "Volume ${vol}%" "$vol"; fi ;;
   mic)
-    if wpctl get-volume @DEFAULT_AUDIO_SOURCE@ | grep -q MUTED; then pop "Microphone muted" 0; else pop "Microphone on" 100; fi ;;
+    out=$(wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null) || exit 0
+    if [[ "$out" == *MUTED* ]]; then pop "Microphone muted" 0; else pop "Microphone on" 100; fi ;;
   brightness)
-    pct=$(brightnessctl -m | cut -d, -f4 | tr -d %)
-    pop "Brightness ${pct}%" "$pct" ;;
+    pct=$(brightnessctl -m 2>/dev/null | cut -d, -f4 | tr -d %)
+    [[ "$pct" =~ ^[0-9]+$ ]] && pop "Brightness ${pct}%" "$pct" ;;
 esac
 OSD_EOF
 
@@ -1216,22 +1234,31 @@ backup "$HOME/.local/bin/battery-notify"
 cat > "$HOME/.local/bin/battery-notify" <<'BAT_EOF'
 #!/usr/bin/env bash
 # Warns at 15% and 5% (average of both T480 batteries). Does not auto-suspend.
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/battery-notify-$(id -u).lock"
+flock -n 9 || exit 0
 level=0
-while sleep 60; do
-  total=0; n=0; charging=0
+while true; do
+  total=0; n=0; on_ac=0
+  for ac in /sys/class/power_supply/AC*/online /sys/class/power_supply/ADP*/online; do
+    [ -r "$ac" ] || continue
+    [ "$(<"$ac")" = "1" ] && on_ac=1
+  done
   for b in /sys/class/power_supply/BAT*; do
     [ -r "$b/capacity" ] || continue
     total=$((total + $(<"$b/capacity"))); n=$((n + 1))
-    [ "$(<"$b/status")" = "Charging" ] && charging=1
+    [ -r "$b/status" ] && [ "$(<"$b/status")" = "Charging" ] && on_ac=1
   done
-  [ "$n" -gt 0 ] || continue
-  pct=$((total / n))
-  if [ "$charging" = 1 ] || [ "$pct" -gt 20 ]; then level=0; continue; fi
-  if [ "$pct" -le 5 ] && [ "$level" -lt 2 ]; then
-    notify-send -u critical "Battery critical" "${pct}% left. Plug in now."; level=2
-  elif [ "$pct" -le 15 ] && [ "$level" -lt 1 ]; then
-    notify-send "Battery low" "${pct}% left."; level=1
+  if [ "$n" -gt 0 ]; then
+    pct=$((total / n))
+    if [ "$on_ac" = 1 ] || [ "$pct" -gt 20 ]; then
+      level=0
+    elif [ "$pct" -le 5 ] && [ "$level" -lt 2 ]; then
+      notify-send -u critical "Battery critical" "${pct}% left. Plug in now."; level=2
+    elif [ "$pct" -le 15 ] && [ "$level" -lt 1 ]; then
+      notify-send "Battery low" "${pct}% left."; level=1
+    fi
   fi
+  sleep 60
 done
 BAT_EOF
 
@@ -1244,13 +1271,14 @@ if pgrep -x wf-recorder >/dev/null; then
   notify-send "Recording saved" "~/Videos"
   exit 0
 fi
+command -v wf-recorder >/dev/null || { notify-send -u critical "Recording failed" "wf-recorder is not installed"; exit 1; }
 mkdir -p "$HOME/Videos"
 out="$HOME/Videos/rec-$(date +%F_%H-%M-%S).mp4"
 if [ "${1:-}" = "full" ]; then
   notify-send "Recording started" "Press the same keys to stop"
   wf-recorder -f "$out"
 else
-  region=$(slurp) || exit 0
+  region=$(slurp) && [ -n "$region" ] || exit 0
   notify-send "Recording started" "Press the same keys to stop"
   wf-recorder -g "$region" -f "$out"
 fi
@@ -1281,6 +1309,12 @@ def _current_user():
     return os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
 
 
+def _logout_cmd():
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return ["hyprctl", "dispatch", "hl.dsp.exit()"]
+    return ["loginctl", "terminate-user", _current_user()]
+
+
 def _fallback_fuzzel():
     try:
         p = subprocess.run(
@@ -1297,7 +1331,7 @@ def _fallback_fuzzel():
     if choice == "Suspend":
         return ["systemctl", "suspend"]
     if choice == "Log out":
-        return ["loginctl", "terminate-user", _current_user()]
+        return _logout_cmd()
     if choice in ("Reboot", "Shut down"):
         c = subprocess.run(
             ["fuzzel", "--dmenu", "--lines=2", "--width=22", "--prompt", f"{choice}? "],
@@ -1315,8 +1349,14 @@ def _run_cmd(cmd):
         return
     # Give Hyprland a moment to unmap the overlay before hyprlock captures screenshot
     if cmd[:2] == ["loginctl", "lock-session"]:
-        time.sleep(0.08)
-    subprocess.Popen(cmd, start_new_session=True)
+        time.sleep(0.15)
+    subprocess.Popen(
+        cmd,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 # Single-instance toggle: running power-menu while open dismisses it
@@ -1327,7 +1367,8 @@ _my_pid = os.getpid()
 
 if os.path.exists(_pid_file):
     try:
-        _old = int(open(_pid_file, "r", encoding="utf-8").read().strip())
+        with open(_pid_file, "r", encoding="utf-8") as _pf:
+            _old = int(_pf.read().strip())
         if _old != _my_pid:
             with open(f"/proc/{_old}/cmdline", "rb") as _cf:
                 if b"power-menu" in _cf.read():
@@ -1374,20 +1415,26 @@ except (ImportError, ValueError):
 
 
 CSS = """
-window.pwr-win {
-  background-color: rgba(17, 17, 27, 0.58);
+window.pwr-win,
+window.pwr-win.background {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+.pwr-backdrop {
+  background-color: rgba(17, 17, 27, 0.34);
 }
 box.pwr-dock {
-  background-color: rgba(24, 24, 37, 0.94);
+  background-color: rgba(24, 24, 37, 0.80);
   border: 2px solid #cba6f7;
   border-radius: 14px;
   padding: 12px;
-  box-shadow: 0 20px 56px rgba(17, 17, 27, 0.72);
+  box-shadow: 0 20px 56px rgba(17, 17, 27, 0.56);
 }
 button.pwr-tile {
   background-image: none;
   box-shadow: none;
-  background-color: rgba(49, 50, 68, 0.42);
+  background-color: rgba(49, 50, 68, 0.34);
   border: 1.5px solid transparent;
   border-radius: 10px;
   padding: 14px 8px 10px 8px;
@@ -1398,7 +1445,7 @@ button.pwr-tile {
 }
 button.pwr-tile:hover,
 button.pwr-tile.selected {
-  background-color: #313244;
+  background-color: rgba(49, 50, 68, 0.78);
   border-color: #cba6f7;
 }
 button.pwr-tile.warn:hover,
@@ -1504,7 +1551,7 @@ ACTIONS = [
     ("Suspend", "s", ("weather-clear-night-symbolic", "system-suspend-symbolic", "media-playback-pause-symbolic"), "", False,
      lambda: ["systemctl", "suspend"]),
     ("Log out", "e", ("system-log-out-symbolic", "application-exit-symbolic"), "", False,
-     lambda: ["loginctl", "terminate-user", _current_user()]),
+     _logout_cmd),
     ("Reboot", "r", ("system-reboot-symbolic", "view-refresh-symbolic"), "warn", True,
      lambda: ["systemctl", "reboot"]),
     ("Shut down", "p", ("system-shutdown-symbolic", "window-close-symbolic"), "danger", True,
@@ -1515,10 +1562,13 @@ ACTIONS = [
 class PowerMenu:
     def __init__(self, app):
         self.app = app
-        self.idx = 0
+        self.idx = None
         self.confirm_action = None
-        self.confirm_idx = 0  # 0 = Cancel (safe default), 1 = Confirm
+        self.confirm_idx = None
         self.pending_cmd = None
+        self._closing = False
+        self._opacity = 0.0
+        self._fade_id = 0
         self.tiles = []
 
         settings = Gtk.Settings.get_default()
@@ -1541,7 +1591,9 @@ class PowerMenu:
         self.win = Gtk.Window(application=app)
         self.win.add_css_class("pwr-win")
         self.win.set_decorated(False)
-        self.win.set_resizable(False)
+        # Keep resizable=True (default) when all 4 layer-shell edges are anchored so
+        # GTK4 accepts the compositor's fullscreen configure size instead of clamping
+        # to dock dimensions and snapping into a corner or flashing on map.
 
         LayerShell.init_for_window(self.win)
         LayerShell.set_layer(self.win, LayerShell.Layer.OVERLAY)
@@ -1556,12 +1608,17 @@ class PowerMenu:
         ):
             LayerShell.set_anchor(self.win, edge, True)
 
+        self.backdrop = Gtk.CenterBox(orientation=Gtk.Orientation.VERTICAL)
+        self.backdrop.add_css_class("pwr-backdrop")
+        self.backdrop.set_hexpand(True)
+        self.backdrop.set_vexpand(True)
+
         self.dock = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.dock.add_css_class("pwr-dock")
         self.dock.set_halign(Gtk.Align.CENTER)
         self.dock.set_valign(Gtk.Align.CENTER)
-        self.dock.set_hexpand(True)
-        self.dock.set_vexpand(True)
+        self.dock.set_hexpand(False)
+        self.dock.set_vexpand(False)
 
         self.stack = Gtk.Stack()
         self.stack.set_hhomogeneous(False)
@@ -1599,6 +1656,7 @@ class PowerMenu:
 
             motion = Gtk.EventControllerMotion()
             motion.connect("enter", lambda _m, _x, _y, idx=i: self._select(idx))
+            motion.connect("leave", lambda _m, idx=i: self._leave_tile(idx))
             btn.add_controller(motion)
 
             row.append(btn)
@@ -1629,6 +1687,7 @@ class PowerMenu:
         self.cancel_btn.connect("clicked", lambda _b: self._leave_confirm())
         cm0 = Gtk.EventControllerMotion()
         cm0.connect("enter", lambda _m, _x, _y: self._select_confirm(0))
+        cm0.connect("leave", lambda _m: self._leave_confirm_btn(0))
         self.cancel_btn.add_controller(cm0)
 
         self.ok_btn = Gtk.Button(label="Confirm")
@@ -1637,6 +1696,7 @@ class PowerMenu:
         self.ok_btn.connect("clicked", lambda _b: self._finish_confirm())
         cm1 = Gtk.EventControllerMotion()
         cm1.connect("enter", lambda _m, _x, _y: self._select_confirm(1))
+        cm1.connect("leave", lambda _m: self._leave_confirm_btn(1))
         self.ok_btn.add_controller(cm1)
 
         btn_row.append(self.cancel_btn)
@@ -1645,20 +1705,27 @@ class PowerMenu:
 
         self.stack.add_named(confirm_box, "confirm")
         self.dock.append(self.stack)
-        self.win.set_child(self.dock)
+        self.backdrop.set_center_widget(self.dock)
+        self.win.set_child(self.backdrop)
 
         # Keyboard navigation
         key_ctrl = Gtk.EventControllerKey()
         key_ctrl.connect("key-pressed", self._on_key)
         self.win.add_controller(key_ctrl)
 
+        # Clear highlight whenever pointer leaves the dock area
+        dock_motion = Gtk.EventControllerMotion()
+        dock_motion.connect("leave", lambda _m: (self._select(None), self._select_confirm(None)))
+        self.dock.add_controller(dock_motion)
+
         # Click outside the centered dock to dismiss
         click_ctrl = Gtk.GestureClick()
         click_ctrl.connect("pressed", self._on_backdrop_click)
         self.win.add_controller(click_ctrl)
 
-        self._select(0)
+        self.backdrop.set_opacity(0.0)
         self.win.present()
+        self._start_fade(1.0, 0.14)
 
     def _make_icon(self, names, fallback_text, size):
         for name in names:
@@ -1670,7 +1737,39 @@ class PowerMenu:
         lbl.set_size_request(size, size)
         return lbl
 
+    def _start_fade(self, target, duration, on_done=None):
+        if self._fade_id:
+            GLib.source_remove(self._fade_id)
+            self._fade_id = 0
+        start_op = self._opacity
+        if duration <= 0 or abs(target - start_op) < 0.001:
+            self._opacity = target
+            self.backdrop.set_opacity(target)
+            if on_done:
+                on_done()
+            return
+        start_t = time.monotonic()
+
+        def _step():
+            t = min(1.0, (time.monotonic() - start_t) / duration)
+            eased = 1.0 - (1.0 - t) ** 3
+            self._opacity = start_op + (target - start_op) * eased
+            self.backdrop.set_opacity(self._opacity)
+            if t >= 1.0:
+                self._fade_id = 0
+                if on_done:
+                    on_done()
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        self._fade_id = GLib.timeout_add(16, _step)
+
     def _select(self, idx):
+        if idx is None:
+            self.idx = None
+            for btn in self.tiles:
+                btn.remove_css_class("selected")
+            return
         self.idx = idx % len(self.tiles)
         for i, btn in enumerate(self.tiles):
             if i == self.idx:
@@ -1678,7 +1777,16 @@ class PowerMenu:
             else:
                 btn.remove_css_class("selected")
 
+    def _leave_tile(self, idx):
+        if self.idx == idx:
+            self._select(None)
+
     def _select_confirm(self, idx):
+        if idx is None:
+            self.confirm_idx = None
+            self.cancel_btn.remove_css_class("selected")
+            self.ok_btn.remove_css_class("selected")
+            return
         self.confirm_idx = idx % 2
         if self.confirm_idx == 0:
             self.cancel_btn.add_css_class("selected")
@@ -1687,7 +1795,13 @@ class PowerMenu:
             self.cancel_btn.remove_css_class("selected")
             self.ok_btn.add_css_class("selected")
 
+    def _leave_confirm_btn(self, idx):
+        if self.confirm_idx == idx:
+            self._select_confirm(None)
+
     def _trigger(self, idx):
+        if self._closing:
+            return
         label, key, icons, tone, needs_confirm, cmd_fn = ACTIONS[idx]
         if not needs_confirm:
             self._close_with(cmd_fn())
@@ -1709,31 +1823,51 @@ class PowerMenu:
         self.ok_btn.remove_css_class("danger")
         if tone:
             self.ok_btn.add_css_class(tone)
-        self._select_confirm(0)
+        self._select_confirm(None)
         self.stack.set_visible_child_name("confirm")
 
     def _leave_confirm(self):
+        if self._closing:
+            return
         self.confirm_action = None
+        self._select_confirm(None)
+        self._select(None)
         self.stack.set_visible_child_name("menu")
 
     def _finish_confirm(self):
-        if self.confirm_action is None:
+        if self._closing or self.confirm_action is None:
             return
         _label, _tone, cmd_fn = self.confirm_action
         self._close_with(cmd_fn())
 
     def _close_with(self, cmd=None):
+        if self._closing:
+            return
+        self._closing = True
         self.pending_cmd = cmd
-        self.win.set_visible(False)
-        self.app.quit()
+        if not self.win.get_mapped():
+            self.win.set_visible(False)
+            self.app.quit()
+            return
+        dur = max(0.04, 0.13 * self._opacity)
+
+        def _done():
+            self.win.set_visible(False)
+            self.app.quit()
+
+        self._start_fade(0.0, dur, on_done=_done)
 
     def _on_backdrop_click(self, _gesture, _n_press, x, y):
+        if self._closing:
+            return
         picked = self.win.pick(x, y, Gtk.PickFlags.DEFAULT)
         if picked is not None and (picked is self.dock or picked.is_ancestor(self.dock)):
             return
         self._close_with(None)
 
     def _on_key(self, _ctrl, keyval, _keycode, _state):
+        if self._closing:
+            return True
         low = Gdk.keyval_to_lower(keyval)
         if self.confirm_action is not None:
             if keyval in (Gdk.KEY_Escape,) or low in (ord("n"), ord("q")):
@@ -1743,7 +1877,7 @@ class PowerMenu:
                 self._finish_confirm()
                 return True
             if keyval in (Gdk.KEY_Left, Gdk.KEY_Right, Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
-                self._select_confirm(self.confirm_idx + 1)
+                self._select_confirm(0 if self.confirm_idx is None else (self.confirm_idx + 1))
                 return True
             if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
                 if self.confirm_idx == 1:
@@ -1757,13 +1891,16 @@ class PowerMenu:
             self._close_with(None)
             return True
         if keyval in (Gdk.KEY_Left, Gdk.KEY_ISO_Left_Tab):
-            self._select(self.idx - 1)
+            self._select((len(self.tiles) - 1) if self.idx is None else (self.idx - 1))
             return True
         if keyval in (Gdk.KEY_Right, Gdk.KEY_Tab):
-            self._select(self.idx + 1)
+            self._select(0 if self.idx is None else (self.idx + 1))
             return True
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
-            self._trigger(self.idx)
+            if self.idx is not None:
+                self._trigger(self.idx)
+            else:
+                self._select(0)
             return True
         for i, (_lbl, key, _icons, _tone, _c, _fn) in enumerate(ACTIONS):
             if low == ord(key):
@@ -1779,17 +1916,22 @@ def main():
     holder = {"menu": None}
     app = Gtk.Application()
     app.connect("activate", lambda a: holder.__setitem__("menu", PowerMenu(a)))
-    GLib.unix_signal_add(
-        GLib.PRIORITY_DEFAULT,
-        signal.SIGTERM,
-        lambda: (app.quit(), GLib.SOURCE_REMOVE)[1],
-    )
+    def _on_sigterm():
+        menu = holder["menu"]
+        if menu is not None:
+            menu._close_with(None)
+        else:
+            app.quit()
+        return GLib.SOURCE_REMOVE
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _on_sigterm)
     try:
         app.run(None)
     finally:
         try:
-            if open(_pid_file, "r", encoding="utf-8").read().strip() == str(_my_pid):
-                os.unlink(_pid_file)
+            with open(_pid_file, "r", encoding="utf-8") as pf:
+                if pf.read().strip() == str(_my_pid):
+                    os.unlink(_pid_file)
         except OSError:
             pass
     if holder["menu"] is not None:
@@ -1924,9 +2066,9 @@ def clean_cmdline(m):
     return f"GRUB_CMDLINE_LINUX_DEFAULT={q}{' '.join(tokens)}{q}"
 txt = re.sub(r'''^GRUB_CMDLINE_LINUX_DEFAULT=(["'])(.*?)\1''', clean_cmdline, txt, count=1, flags=re.M)
 txt = re.sub(r'^GRUB_HIDDEN_TIMEOUT_QUIET=.*\n?', '', txt, flags=re.M)
-if re.search(r'^GRUB_TIMEOUT_STYLE=hidden\s*$', txt, re.M):
+if re.search(r'''^GRUB_TIMEOUT_STYLE=["']?hidden["']?\s*$''', txt, re.M):
     txt = re.sub(r'^GRUB_TIMEOUT_STYLE=.*$', 'GRUB_TIMEOUT_STYLE=menu', txt, count=1, flags=re.M)
-    if re.search(r'^GRUB_TIMEOUT=[01]\s*$', txt, re.M):
+    if re.search(r'''^GRUB_TIMEOUT=["']?[01]["']?\s*$''', txt, re.M):
         txt = re.sub(r'^GRUB_TIMEOUT=.*$', 'GRUB_TIMEOUT=5', txt, count=1, flags=re.M)
 with open(path, "w", encoding="utf-8") as f:
     f.write(txt)
@@ -2613,9 +2755,9 @@ def set_kv(src, key, val):
 if hide_grub:
     txt = set_kv(txt, "GRUB_TIMEOUT_STYLE", "hidden")
     txt = set_kv(txt, "GRUB_TIMEOUT", "1")
-elif re.search(r'^GRUB_TIMEOUT_STYLE=hidden\s*$', txt, re.M):
+elif re.search(r'''^GRUB_TIMEOUT_STYLE=["']?hidden["']?\s*$''', txt, re.M):
     txt = set_kv(txt, "GRUB_TIMEOUT_STYLE", "menu")
-    if re.search(r'^GRUB_TIMEOUT=[01]\s*$', txt, re.M):
+    if re.search(r'''^GRUB_TIMEOUT=["']?[01]["']?\s*$''', txt, re.M):
         txt = set_kv(txt, "GRUB_TIMEOUT", "3")
 
 with open(path, "w", encoding="utf-8") as f:
